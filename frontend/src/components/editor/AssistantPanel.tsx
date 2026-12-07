@@ -306,7 +306,7 @@ function AssistantPanel({ projectId, commands, selectedLabel, onSend, onDecide }
                 aria-pressed={voiceState === "recording"}
                 title={voiceState === "recording" ? "Stop recording" : "Record voice command (English, Hindi or Marathi)"}
                 className={`gs-btn h-[24px] w-[27px] px-0 ${voiceState === "recording" ? "border-gs-err/60 bg-gs-err/15 text-[#e0a29d]" : ""}`}>
-                {voiceState === "requesting" || voiceState === "processing" ? <Loader2 size={12} className="animate-spin" /> : voiceState === "recording" ? <Square size={10} fill="currentColor" /> : <Mic size={12} />}
+                {voiceState === "requesting" || voiceState === "processing" ? <Loader2 size={12} className="animate-spin" /> : voiceState === "recording" ? <Square size={10} fill="currentColor" /> : <Mic size={18} />}
               </button>
               <button data-testid="ai-command-send-button" type="submit" disabled={busy || voiceState !== "idle" || !text.trim()} className="gs-btn gs-btn-primary h-[24px] shrink-0 px-2 text-[11.5px]">
                 Send <CornerDownLeft size={11} />

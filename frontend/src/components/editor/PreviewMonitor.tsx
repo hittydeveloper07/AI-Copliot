@@ -1,5 +1,5 @@
 import { ChevronFirst, Pause, Play, StepBack, StepForward, Volume2, VolumeX } from "lucide-react";
-import { forwardRef, memo, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
+import { forwardRef, memo, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Tip } from "@/components/common/Tip";
 import { FIRE_PREVIEW_URL, SMOKE_PREVIEW_URL } from "@/lib/api";
 import { EMPTY_LOOK, overlayBox, OverlayLayer, ProgramLook, textBox } from "@/components/editor/programLook";
@@ -29,10 +29,13 @@ interface Props {
   onBoundary?: () => void;
   /** Next clip's media, preloaded so the cut does not stall. */
   preloadSrc?: string | null;
+  /** Source time (s) the next clip starts at: the standby player is parked on that frame ahead of the cut. */
+  preloadSec?: number | null;
+  onMutedChange?: (muted: boolean) => void;
   /** Overlay kinds present anywhere on the timeline: one looping element per kind stays mounted and is reused. */
   overlayKinds?: string[];
   gapPlaying?: boolean;
-  dissolveBackdrop?: { src: string; sec: number } | null;
+  dissolveBackdrop?: { src: string; sec: number; active: boolean } | null;
 }
 
 const OVERLAY_SRC: Record<string, string> = { fire: FIRE_PREVIEW_URL, smoke: SMOKE_PREVIEW_URL };
@@ -89,7 +92,7 @@ function PooledOverlay({ kind, layer }: { kind: string; layer: OverlayLayer | nu
   );
 }
 
-const DissolveBackdrop = memo(function DissolveBackdrop({ src, sec }: { src: string; sec: number }) {
+const DissolveBackdrop = memo(function DissolveBackdrop({ src, sec, active }: { src: string; sec: number; active: boolean }) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const v = ref.current;
@@ -97,8 +100,27 @@ const DissolveBackdrop = memo(function DissolveBackdrop({ src, sec }: { src: str
     const hold = () => { v.currentTime = Math.max(0, sec); v.pause(); };
     if (v.readyState >= 1) hold(); else v.addEventListener("loadedmetadata", hold, { once: true });
   }, [src, sec]);
-  return <video ref={ref} data-testid="preview-dissolve-backdrop" src={src} muted playsInline preload="auto" className="pointer-events-none absolute inset-0 h-full w-full object-contain" />;
+  return <video ref={ref} data-testid="preview-dissolve-backdrop" data-active={active ? "on" : "off"} src={src} muted playsInline preload="auto"
+    className="pointer-events-none absolute inset-0 h-full w-full object-contain" style={{ visibility: active ? "visible" : "hidden" }} />;
 });
+
+/** Resolves once `v` shows the frame at `sec` (or after a safety timeout, so a cut can never hang). */
+function prime(v: HTMLVideoElement, sec: number) {
+  return new Promise<void>((resolve) => {
+    const events = ["loadedmetadata", "loadeddata", "canplay", "seeked"];
+    let timer = 0;
+    const off = () => { events.forEach((e) => v.removeEventListener(e, check)); window.clearTimeout(timer); };
+    function check() {
+      if (v.readyState >= 1 && Math.abs(v.currentTime - sec) >= 0.08) v.currentTime = sec;
+      if (v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - sec) < 0.1) { off(); resolve(); }
+    }
+    events.forEach((e) => v.addEventListener(e, check));
+    timer = window.setTimeout(() => { off(); resolve(); }, 3000);
+    check();
+  });
+}
+
+const frameReady = (v: HTMLVideoElement | null, sec: number) => !!v && v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - sec) < 0.1;
 
 function useFit(aspect: number) {
   const ref = useRef<HTMLDivElement>(null);
@@ -117,9 +139,23 @@ function useFit(aspect: number) {
   return { ref, size };
 }
 
-const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor({ src, title, mode, aspect, fps, seek, look: lookProp, programMs, playheadMs, onProgramSeek, onPlayGap, onTime, onPlayingChange, boundarySec, onBoundary, preloadSrc, overlayKinds, gapPlaying, atEnd, dissolveBackdrop }, handle) {
+const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor({ src, title, mode, aspect, fps, seek, look: lookProp, programMs, playheadMs, onProgramSeek, onPlayGap, onTime, onPlayingChange, boundarySec, onBoundary, preloadSrc, preloadSec, onMutedChange, overlayKinds, gapPlaying, atEnd, dissolveBackdrop }, handle) {
   const look = mode === "timeline" && lookProp ? lookProp : EMPTY_LOOK;
-  const video = useRef<HTMLVideoElement>(null);
+  // Two stacked players: the next clip is parked on its first frame in the standby one and swapped in at the cut (no reload flash).
+  const els = useRef<(HTMLVideoElement | null)[]>([null, null]);
+  const slotSrc = useRef<(string | null)[]>([null, null]);
+  const activeRef = useRef(0);
+  const [active, setActive] = useState(0);
+  const cutToken = useRef(0);
+  const pendingCut = useRef(false);
+  const video = useMemo(() => ({ get current() { return els.current[activeRef.current]; } }), []);
+  const attach = (idx: number, url: string) => {
+    const el = els.current[idx];
+    if (!el || slotSrc.current[idx] === url) return;
+    slotSrc.current[idx] = url;
+    el.src = url;
+    el.load();
+  };
   const { ref, size } = useFit(aspect);
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
@@ -128,11 +164,20 @@ const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor(
   const playIntent = useRef(false);
   const onTimeRef = useRef(onTime);
   onTimeRef.current = onTime;
+  const lookRef = useRef(look);
+  lookRef.current = look;
   const timelineMode = mode === "timeline";
   const frameScale = size.w > 0 ? (size.w - 24) / 1920 : 0.3;
 
   // A gap / end of timeline unmounts the <video> without a pause event: reset the play state with it.
-  useEffect(() => { if (!src) { setPlaying(false); playIntent.current = false; } }, [src]);
+  useEffect(() => {
+    if (src) return;
+    cutToken.current++;
+    pendingCut.current = false;
+    els.current.forEach((v) => v?.pause());
+    setPlaying(false);
+    playIntent.current = false;
+  }, [src]);
   useEffect(() => { onPlayingChange?.(playing && !!src); }, [playing, src, onPlayingChange]);
 
   // Frame-accurate cut detection (timeupdate only fires ~4×/s, which overshoots or misses the end of a file).
@@ -146,8 +191,8 @@ const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor(
     const tick = (now: number) => {
       const v = video.current;
       const b = boundaryRef.current;
-      if (v && b.sec != null && !b.fired && v.currentTime >= b.sec - 0.03) { b.fired = true; b.cb?.(); }
-      if (v && now - lastReport >= 33) { lastReport = now; onTimeRef.current(v.currentTime, playIntent.current); }
+      if (v && !pendingCut.current && b.sec != null && !b.fired && v.currentTime >= b.sec - 0.03) { b.fired = true; b.cb?.(); }
+      if (v && !pendingCut.current && now - lastReport >= 33) { lastReport = now; onTimeRef.current(v.currentTime, playIntent.current); }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -162,7 +207,7 @@ const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor(
     if (!v) return;
     v.playbackRate = look.speed;
     v.volume = Math.max(0, Math.min(1, look.volume));
-  }, [look.speed, look.volume, src]);
+  }, [look.speed, look.volume, src, active, video]);
   const filter = [
     look.bw ? "grayscale(1)" : "",
     look.blur > 0 ? `blur(${(look.blur * 14 * Math.max(frameScale, 0.2)).toFixed(2)}px)` : "",
@@ -181,12 +226,50 @@ const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor(
   useImperativeHandle(handle, () => ({ toggle }));
 
   useEffect(() => {
-    const v = video.current;
-    if (v && seek && Number.isFinite(seek.sec)) {
-      const apply = () => { if (seek.pause) v.pause(); v.currentTime = Math.max(0, seek.sec); if (seek.play) v.play().catch(() => {}); };
+    if (!src || !seek || !Number.isFinite(seek.sec)) return;
+    const token = ++cutToken.current;
+    pendingCut.current = false;
+    const cur = activeRef.current;
+    const other = 1 - cur;
+    const sec = Math.max(0, seek.sec);
+    const finish = (idx: number) => {
+      const v = els.current[idx];
+      if (!v) return;
+      if (idx !== activeRef.current) {
+        const old = els.current[activeRef.current];
+        activeRef.current = idx;
+        setActive(idx);
+        old?.pause();
+      }
+      v.playbackRate = lookRef.current.speed;
+      v.volume = Math.max(0, Math.min(1, lookRef.current.volume));
+      if (seek.pause) v.pause();
+      if (seek.play) v.play().catch(() => {});
+    };
+    if (slotSrc.current[other] === src && frameReady(els.current[other], sec)) { finish(other); return; }
+    const v = els.current[cur];
+    if (slotSrc.current[cur] === src && v) {
+      const apply = () => { if (seek.pause) v.pause(); v.currentTime = sec; if (seek.play) v.play().catch(() => {}); };
       if (v.readyState >= 1) apply(); else v.addEventListener("loadedmetadata", apply, { once: true });
+      return;
     }
+    const sv = els.current[other];
+    if (!sv) return;
+    attach(other, src);
+    pendingCut.current = true;
+    prime(sv, sec).then(() => { if (token === cutToken.current) { pendingCut.current = false; finish(other); } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seek, src]);
+
+  // Park the standby player on the next clip's first frame while the current clip plays.
+  useEffect(() => {
+    const other = 1 - activeRef.current;
+    const sv = els.current[other];
+    if (!preloadSrc || !sv || pendingCut.current) return;
+    attach(other, preloadSrc);
+    if (preloadSec != null) void prime(sv, Math.max(0, preloadSec));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preloadSrc, preloadSec, active]);
 
   const step = (frames: number) => {
     if (timelineMode) { video.current?.pause(); onProgramSeek(Math.max(0, Math.min(programMs, playheadMs + (frames * 1000) / fps))); return; }
@@ -208,29 +291,33 @@ const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor(
       <div ref={ref} className="relative flex min-h-0 flex-1 items-center justify-center bg-gs-bg p-3">
         {/* isolate: keeps the screen-blended fire/glitch layers' blend group inside this frame instead of the whole page (compositor cost per frame). */}
         <div data-testid="preview-frame" className={`relative isolate overflow-hidden bg-black transition-shadow duration-300 ${playing || gapPlaying ? "shadow-[0_0_0_1px_#5f6b5c,0_8px_40px_-12px_rgba(183,199,176,0.35)]" : "shadow-[0_0_0_1px_#30363D]"}`} style={{ width: size.w - 24, height: size.h - 24 }}>
-          {src ? (
-            <>
-              {dissolveBackdrop && <DissolveBackdrop src={dissolveBackdrop.src} sec={dissolveBackdrop.sec} />}
-              <video
-                ref={video}
-                data-testid="preview-video"
-                src={src}
-                muted={muted || look.volume <= 0}
-                playsInline
-                preload="auto"
-                data-filter={filter || "none"}
-                data-glitch={look.glitch > 0 ? "on" : "off"}
-                className={`gs-program-video relative h-full w-full object-contain will-change-transform ${look.glitch > 0 ? "gs-glitch" : ""}`}
-                style={{ filter: filter || undefined, opacity: look.opacity, ["--gs-glitch" as string]: look.glitch }}
-                onPlay={() => { setPlaying(true); playIntent.current = true; }}
-                onPause={(e) => { setPlaying(false); if (!e.currentTarget.ended) playIntent.current = false; }}
-                onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
-                onTimeUpdate={(e) => { setCurrent(e.currentTarget.currentTime); if (!timelineMode) onTimeRef.current(e.currentTarget.currentTime, playIntent.current); }}
-                onEnded={onEnded}
-                onClick={toggle}
-              />
-            </>
-          ) : hasLayers ? null : (
+          <div className={src ? "contents" : "hidden"}>
+            {dissolveBackdrop && <DissolveBackdrop src={dissolveBackdrop.src} sec={dissolveBackdrop.sec} active={dissolveBackdrop.active} />}
+            {[0, 1].map((idx) => {
+              const on = idx === active;
+              return (
+                <video
+                  key={idx}
+                  ref={(el) => { els.current[idx] = el; }}
+                  data-testid={on ? "preview-video" : "preview-standby-video"}
+                  muted={!on || muted || look.volume <= 0}
+                  playsInline
+                  preload="auto"
+                  data-filter={on ? filter || "none" : undefined}
+                  data-glitch={on ? (look.glitch > 0 ? "on" : "off") : undefined}
+                  className={`gs-program-video absolute inset-0 h-full w-full object-contain will-change-transform ${on && look.glitch > 0 ? "gs-glitch" : ""}`}
+                  style={on ? { zIndex: 2, filter: filter || undefined, opacity: look.opacity, ["--gs-glitch" as string]: look.glitch } : { zIndex: 1, opacity: 0, pointerEvents: "none" }}
+                  onPlay={() => { if (idx !== activeRef.current) return; setPlaying(true); playIntent.current = true; }}
+                  onPause={(e) => { if (idx !== activeRef.current) return; setPlaying(false); if (!e.currentTarget.ended) playIntent.current = false; }}
+                  onLoadedMetadata={(e) => { if (idx === activeRef.current) setDuration(e.currentTarget.duration || 0); }}
+                  onTimeUpdate={(e) => { if (idx !== activeRef.current || pendingCut.current) return; setCurrent(e.currentTarget.currentTime); if (!timelineMode) onTimeRef.current(e.currentTarget.currentTime, playIntent.current); }}
+                  onEnded={() => { if (idx === activeRef.current && !pendingCut.current) onEnded(); }}
+                  onClick={toggle}
+                />
+              );
+            })}
+          </div>
+          {src || hasLayers ? null : (
             <div data-testid="preview-empty" className="flex h-full w-full flex-col items-center justify-center gap-1 text-center">
               <span className="text-[12.5px] text-gs-muted">Nothing to preview</span>
               <span className="text-[11px] text-gs-faint">Select media in the library or a clip on the timeline</span>
@@ -281,7 +368,7 @@ const PreviewMonitor = forwardRef<PreviewHandle, Props>(function PreviewMonitor(
             </button>
           </Tip>
           <Tip label="Next frame"><button data-testid="preview-next-frame-button" className="gs-icon-btn" disabled={!src && !timelineMode} onClick={() => step(1)}><StepForward size={14} /></button></Tip>
-          <Tip label={muted ? "Unmute" : "Mute"}><button data-testid="preview-mute-button" className="gs-icon-btn" disabled={!src} onClick={() => setMuted((m) => !m)}>{muted ? <VolumeX size={14} /> : <Volume2 size={14} />}</button></Tip>
+          <Tip label={muted ? "Unmute" : "Mute"}><button data-testid="preview-mute-button" className="gs-icon-btn" disabled={!src} onClick={() => { setMuted(!muted); onMutedChange?.(!muted); }}>{muted ? <VolumeX size={14} /> : <Volume2 size={14} />}</button></Tip>
         </div>
         <span data-testid="preview-duration" className="w-[96px] text-right font-mono text-[12px] text-gs-faint">{timecode(mode === "timeline" ? programMs : duration * 1000, fps)}</span>
       </div>

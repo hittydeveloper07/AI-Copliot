@@ -79,6 +79,12 @@ public class ExportService {
             Path path = storage.resolve(v.getStorageKey());
             sources.put(v.getId(), new RenderPlan.Source(path, ffmpeg.hasAudio(path)));
         }
+        boolean hasTitles = tl.tracks().stream().filter(t -> t.type() == com.copilot.video.timeline.TrackType.TEXT && !t.muted()).flatMap(t -> t.clips().stream())
+                .anyMatch(c -> c.effects().stream().anyMatch(e -> EffectNames.TEXT.equals(e.type())));
+        if (hasTitles && !ffmpeg.hasFilter("ass")) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Title rendering is unavailable: the server's FFmpeg (" + ffmpeg.ffmpeg() + ") was built without the 'ass' (libass) filter. Install an FFmpeg build with libass or remove the titles to export.");
+        }
         ExportJob job = new ExportJob();
         job.setProject(p);
         job.setUser(users.getReferenceById(userId));
@@ -125,6 +131,7 @@ public class ExportService {
     }
 
     private void run(UUID jobId, UUID userId, List<String> cmd, Path out, Path titleFile, long durationMs) {
+        log.info("Export {} FFmpeg command: {}", jobId, String.join(" ", cmd));
         update(jobId, userId, j -> { j.setStatus(ExportJob.Status.RUNNING); j.setProgress(0); });
         Path errLog = out.resolveSibling(out.getFileName() + ".log");
         try {

@@ -72,7 +72,13 @@ export default function Editor() {
 
   // Resolved stream URLs: lets a cut switch the <video> src in the same render as the seek (no stale-frame flash).
   const resolvedSrc = useRef(new Map<string, string>());
-  const resolve = useCallback((mediaId: string) => data.streamUrl(mediaId).then((s) => { resolvedSrc.current.set(mediaId, s.url); return s.url; }), [data.streamUrl]);
+  const resolvedAt = useRef(new Map<string, number>());
+  // A media's URL is reused (tokens last 2 h) so every consumer shares one URL and a player never reloads mid-clip.
+  const resolve = useCallback((mediaId: string) => {
+    const cached = resolvedSrc.current.get(mediaId);
+    if (cached && Date.now() - (resolvedAt.current.get(mediaId) ?? 0) < 30 * 60_000) return Promise.resolve(cached);
+    return data.streamUrl(mediaId).then((s) => { resolvedSrc.current.set(mediaId, s.url); resolvedAt.current.set(mediaId, Date.now()); return s.url; });
+  }, [data.streamUrl]);
   useEffect(() => {
     if (!preview.mediaId) { setPreviewSrc(null); return; }
     let alive = true;
@@ -89,13 +95,21 @@ export default function Editor() {
       .find((c) => c.videoId && playheadMs >= c.startMs && playheadMs < c.startMs + c.durationMs) ?? null;
   }, [timeline, playheadMs]);
   const look = useMemo(() => (timeline ? programLook(timeline, playheadMs, programClip) : null), [timeline, playheadMs, programClip]);
+  // Next clip after the current cut: its player is parked on the first frame before playback reaches it.
+  const nextClip = useMemo(() => (preview.mode === "timeline" && preview.endMs > 0
+    ? visualClips.find((c) => c.startMs >= preview.endMs - 40 && c.startMs <= preview.endMs + 40) ?? null : null), [visualClips, preview.mode, preview.endMs]);
+  // The outgoing clip's final frame stays loaded under a dissolve before it starts, and is shown only while it runs.
   const dissolveFrom = useMemo(() => {
-    const e = programClip?.effects.find((fx) => fx.type === "transition.dissolve");
-    const durationMs = Number(e?.params.duration ?? 0) * 1000;
-    if (!e || !durationMs || playheadMs >= (programClip?.startMs ?? 0) + durationMs) return null;
-    const from = visualClips.find((c) => c.id === e.params.fromClipId);
-    return from?.videoId ? { clip: from, durationMs } : null;
-  }, [programClip, playheadMs, visualClips]);
+    for (const c of [programClip, nextClip]) {
+      const e = c?.effects.find((fx) => fx.type === "transition.dissolve");
+      const durationMs = Number(e?.params.duration ?? 0) * 1000;
+      if (!c || !e || !durationMs) continue;
+      const from = visualClips.find((v) => v.id === e.params.fromClipId);
+      if (!from?.videoId) continue;
+      return { clip: from, active: c === programClip && playheadMs < c.startMs + durationMs };
+    }
+    return null;
+  }, [programClip, nextClip, playheadMs, visualClips]);
   const [dissolveSrc, setDissolveSrc] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -108,9 +122,11 @@ export default function Editor() {
   const dissolveBackdrop = dissolveFrom && dissolveSrc ? {
     src: dissolveSrc,
     sec: (dissolveFrom.clip.sourceInMs + Math.max(0, dissolveFrom.clip.durationMs - 40) * (dissolveFrom.clip.speed || 1)) / 1000,
+    active: dissolveFrom.active,
   } : null;
+  const [previewMuted, setPreviewMuted] = useState(false);
   const audioClips = useMemo(() => (timeline ? timeline.tracks.filter((t) => t.type === "AUDIO" && !t.muted).flatMap((t) => t.clips)
-    .filter((c) => c.videoId && playheadMs >= c.startMs && playheadMs < c.startMs + c.durationMs) : []), [timeline, playheadMs]);
+    .filter((c) => c.videoId) : []), [timeline]);
 
   const selectedClip = useMemo(
     () => timeline?.tracks.flatMap((t) => t.clips).find((c) => c.id === selectedClipId) ?? null,
@@ -165,9 +181,6 @@ export default function Editor() {
   const overlayKinds = useMemo(() => Array.from(new Set((timeline?.tracks ?? []).flatMap((t) => t.clips)
     .map((c) => c.effectType).filter((t): t is string => t === "overlay.fire" || t === "overlay.smoke").map((t) => t.split(".")[1]))), [timeline]);
 
-  // Next clip after the current cut: preloaded so playback continues without stalling.
-  const nextClip = useMemo(() => (preview.mode === "timeline" && preview.endMs > 0
-    ? visualClips.find((c) => c.startMs >= preview.endMs - 40 && c.startMs <= preview.endMs + 40) ?? null : null), [visualClips, preview.mode, preview.endMs]);
   const [preloadSrc, setPreloadSrc] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -326,7 +339,7 @@ export default function Editor() {
         onRedo={data.redo}
         onExport={() => setExportOpen(true)}
       />
-      <AudioBed clips={preview.mode === "timeline" ? audioClips : []} playheadMs={playheadMs} playing={(programPlaying || gapPlaying) && preview.mode === "timeline"} streamUrl={data.streamUrl} />
+      <AudioBed clips={audioClips} muted={previewMuted} playheadMs={playheadMs} playing={(programPlaying || gapPlaying) && preview.mode === "timeline"} streamUrl={data.streamUrl} />
       <ExportDialog open={exportOpen} onOpenChange={setExportOpen} project={project} timelineMs={timeline.durationMs} jobs={data.exports} live={data.socketOpen} onStart={data.startExport} />
       <PanelGroup direction="vertical" className="min-h-0 flex-1">
         <Panel defaultSize={68} minSize={38}>
@@ -370,6 +383,8 @@ export default function Editor() {
                 boundarySec={boundarySec}
                 onBoundary={onBoundary}
                 preloadSrc={preloadSrc}
+                preloadSec={nextClip ? nextClip.sourceInMs / 1000 : null}
+                onMutedChange={setPreviewMuted}
                 overlayKinds={overlayKinds}
                 gapPlaying={gapPlaying}
                 atEnd={!!preview.hold}

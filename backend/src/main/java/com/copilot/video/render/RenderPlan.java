@@ -22,6 +22,7 @@ import java.util.function.Predicate;
  * cross dissolve (incoming clip over a held outgoing frame), glitch (clip, V3 range, transition),
  * black-and-white, blur, brightness/contrast/saturation, fire and smoke overlays with opacity + position, audio fades.
  * Titles are rendered through libass with the same bundled font and layout contract as the preview.
+ * Clip overlays repeat their last frame to the clip's declared end, so a video stream a few ms shorter than its timeline slot never flashes black at a cut.
  * Not rendered (ignored): glow, reverse.
  */
 public final class RenderPlan {
@@ -113,7 +114,7 @@ public final class RenderPlan {
                 chain.append(String.format(Locale.ROOT, ",setpts=PTS+%s/TB[v%d];", start, layer));
                 fg.append(chain);
                 String renderEnd = dissolveTail > 0 ? sec(c.startMs() + c.durationMs() + Math.round(dissolveTail * 1000)) : end;
-                fg.append(String.format(Locale.ROOT, "[%s][v%d]overlay=eof_action=pass:enable='between(t,%s,%s)'[%s];", cur, layer, start, renderEnd, out));
+                fg.append(String.format(Locale.ROOT, "[%s][v%d]overlay=eof_action=repeat:enable='between(t,%s,%s)'[%s];", cur, layer, start, renderEnd, out));
                 if (t.type() == TrackType.VIDEO && s.hasAudio() && c.volume() > 0) audio.add(audioChain(fg, input, c, audio.size()));
                 cur = out;
                 input++;

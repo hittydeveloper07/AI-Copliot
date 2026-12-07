@@ -30,6 +30,8 @@ public class FfmpegService {
 
     public record Probe(Long durationMs, Integer width, Integer height, String videoCodec, boolean hasVideo, boolean hasAudio) {}
     private volatile String version;
+    private volatile String ffmpegBin;
+    private volatile java.util.Set<String> filterNames = java.util.Set.of();
 
     @PostConstruct
     void init() throws Exception {
@@ -40,7 +42,8 @@ public class FfmpegService {
                 Files.copy(in, titleFont(), StandardCopyOption.REPLACE_EXISTING);
             }
         }
-        version = run(List.of(props.render().ffmpegPath(), "-hide_banner", "-version"), 15).lines().findFirst()
+        resolveBinary();
+        version = run(List.of(ffmpeg(), "-hide_banner", "-version"), 15).lines().findFirst()
                 .map(l -> l.replace("ffmpeg version ", "").split(" ")[0]).orElse(null);
         if (version != null && !Files.exists(fireAsset())) {
             Thread.ofVirtual().start(this::generateFire);
@@ -62,7 +65,39 @@ public class FfmpegService {
     }
 
     public String ffmpeg() {
-        return props.render().ffmpegPath();
+        return ffmpegBin != null ? ffmpegBin : props.render().ffmpegPath();
+    }
+
+    public boolean hasFilter(String name) {
+        return filterNames.contains(name);
+    }
+
+    /** Uses the configured FFmpeg, or the first installed build that has the filters exports need (title rendering needs libass). */
+    private void resolveBinary() {
+        List<String> candidates = new java.util.ArrayList<>(List.of(props.render().ffmpegPath()));
+        String which = run(List.of("sh", "-c", "which -a ffmpeg 2>/dev/null"), 10);
+        if (which != null) which.lines().map(String::trim).filter(l -> !l.isEmpty()).forEach(candidates::add);
+        candidates.addAll(List.of("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/root/tools/ffmpeg"));
+        String fallback = null;
+        for (String c : candidates.stream().distinct().toList()) {
+            java.util.Set<String> names = filtersOf(c);
+            if (names.isEmpty()) continue;
+            if (fallback == null) { fallback = c; ffmpegBin = c; filterNames = names; }
+            if (names.contains("ass")) { ffmpegBin = c; filterNames = names; break; }
+        }
+        log.info("Export FFmpeg: {} (configured {}), ass filter available: {}", ffmpeg(), props.render().ffmpegPath(), hasFilter("ass"));
+        if (!hasFilter("ass")) log.warn("FFmpeg at {} has no 'ass' filter (libass); exports with titles will be refused", ffmpeg());
+    }
+
+    private java.util.Set<String> filtersOf(String bin) {
+        String out = run(List.of(bin, "-hide_banner", "-filters"), 15);
+        java.util.Set<String> names = new java.util.HashSet<>();
+        if (out == null) return names;
+        for (String line : out.split("\n")) {
+            String[] parts = line.trim().split("\\s+");
+            if (parts.length >= 3 && parts[0].length() == 3) names.add(parts[1]);
+        }
+        return names;
     }
 
     public Path fireAsset() {

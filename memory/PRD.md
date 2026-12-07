@@ -55,3 +55,9 @@ User choices: sign-in now (email + password), real video upload & preview.
 - P0: more AI-driven effects (glitch transition, cinematic grade, glowing text), razor/split tool.
 - P1: server-side ffprobe metadata/thumbnails, export presets, cancel export, cross-track clip dragging.
 - P2: moving-motion dissolve handles (current true dissolve holds the outgoing final frame), version restore/compare, object storage backend, account settings, collaboration.
+
+## Export / preview / audio fixes (2026-12-07)
+- Export: FfmpegService resolves an FFmpeg build that has the `ass` (libass) filter (configured path first, then PATH/usr/bin fallbacks) and logs the executable; ExportService refuses title exports with a clear 503 if none has it. Video clip overlays use `eof_action=repeat` (a stream a few ms shorter than its slot no longer leaves one black frame at a cut). FFmpeg command is logged per job.
+- Preview: PreviewMonitor uses two stacked players (next clip parked on its first frame, swapped at the cut); time reports suppressed while a cut is pending; dissolve backdrop stays preloaded and is shown only during the dissolve; stream URLs reused for 30 min so players never reload mid-clip.
+- Audio: AudioBed keeps every audio-track clip loaded, plays only inside its range, honours track mute, preview mute button, clip volume, fades; re-syncs on seek/pause/resume.
+- Regression: tests/regression_export_preview_audio.py (1080p60 export: title, cut, dissolve, final fade, audible AAC to the end).
